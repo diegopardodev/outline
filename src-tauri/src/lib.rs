@@ -132,6 +132,61 @@ fn rename_path(from: String, to: String) -> Result<(), String> {
     fs::rename(&from, &to).map_err(err)
 }
 
+// Picks a free name in `dir` the way Finder does: "name copy.ext", "name copy 2.ext", …
+fn free_name(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let path = Path::new(name);
+    let stem = path.file_stem().unwrap_or(name).to_string_lossy().into_owned();
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let (stem, ext) = if first.is_dir() { (name.to_string_lossy().into_owned(), String::new()) } else { (stem, ext) };
+    (1..)
+        .map(|n| dir.join(if n == 1 { format!("{stem} copy{ext}") } else { format!("{stem} copy {n}{ext}") }))
+        .find(|p| !p.exists())
+        .unwrap()
+}
+
+fn copy_recursive(from: &Path, to: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(from)?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(from)?;
+        return std::os::unix::fs::symlink(target, to);
+    }
+    if meta.is_dir() {
+        fs::create_dir(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            copy_recursive(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    fs::copy(from, to).map(|_| ())
+}
+
+// Copies files and folders dropped from Finder into `dir`, returning the new paths.
+#[tauri::command]
+async fn copy_into(paths: Vec<String>, dir: String) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = PathBuf::from(dir);
+        let mut created = Vec::new();
+        for raw in paths {
+            let from = PathBuf::from(&raw);
+            let Some(name) = from.file_name() else { continue };
+            if dir.starts_with(&from) {
+                return Err(format!("Can't copy “{}” into itself.", name.to_string_lossy()));
+            }
+            let to = free_name(&dir, name);
+            copy_recursive(&from, &to).map_err(|e| format!("{}: {e}", name.to_string_lossy()))?;
+            created.push(to.to_string_lossy().into_owned());
+        }
+        Ok(created)
+    })
+    .await
+    .map_err(err)?
+}
+
 #[tauri::command]
 fn delete_path(path: String) -> Result<(), String> {
     trash::delete(&path).map_err(err)
@@ -200,8 +255,9 @@ fn reveal_in_finder(path: String) -> Result<(), String> {
     Ok(())
 }
 
+// The path to open at startup, and whether the webview has already taken it.
 #[derive(Default)]
-struct LaunchPath(Mutex<Option<String>>);
+struct LaunchPath(Mutex<Option<String>>, AtomicBool);
 
 #[derive(Serialize, Clone)]
 struct OpenRequest {
@@ -223,7 +279,9 @@ fn launch_target(args: &[String], cwd: Option<&str>) -> Option<OpenRequest> {
 
 #[tauri::command]
 fn take_launch_path(state: State<LaunchPath>) -> Option<OpenRequest> {
-    let path = state.0.lock().ok()?.take()?;
+    let mut slot = state.0.lock().ok()?;
+    state.1.store(true, Ordering::SeqCst);
+    let path = slot.take()?;
     let p = Path::new(&path);
     Some(OpenRequest { is_dir: p.is_dir(), path })
 }
@@ -296,7 +354,7 @@ pub fn run() {
     }));
     builder
         .plugin(tauri_plugin_dialog::init())
-        .manage(LaunchPath(Mutex::new(launch)))
+        .manage(LaunchPath(Mutex::new(launch), AtomicBool::new(false)))
         .manage(WatchState::default())
         .manage(pty::Ptys::default())
         .manage(lsp::Servers::default())
@@ -350,6 +408,7 @@ pub fn run() {
             create_file,
             create_dir,
             rename_path,
+            copy_into,
             delete_path,
             list_files,
             watch_root,
@@ -390,6 +449,27 @@ pub fn run() {
                 if !allowed && code.is_some() && !app.webview_windows().is_empty() {
                     api.prevent_exit();
                     request_quit(app);
+                }
+            }
+            // Folders or files dropped on the Dock icon (or opened with "Open With").
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Opened { urls } => {
+                let Some(path) = urls.iter().find_map(|u| u.to_file_path().ok()) else { return };
+                let Ok(path) = fs::canonicalize(&path) else { return };
+                let request = OpenRequest { is_dir: path.is_dir(), path: path.to_string_lossy().into_owned() };
+                let launch = app.state::<LaunchPath>();
+                let mut slot = launch.0.lock().unwrap();
+                if launch.1.load(Ordering::SeqCst) {
+                    drop(slot);
+                    let _ = app.emit("open-path", request);
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.unminimize();
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                } else {
+                    // The webview hasn't asked for its launch path yet; hand it over then.
+                    *slot = Some(request.path);
                 }
             }
             tauri::RunEvent::Exit => {

@@ -32,6 +32,7 @@ export const fs = {
   createFile: (path: string) => invoke<void>("create_file", { path }),
   createDir: (path: string) => invoke<void>("create_dir", { path }),
   rename: (from: string, to: string) => invoke<void>("rename_path", { from, to }),
+  copyInto: (paths: string[], dir: string) => invoke<string[]>("copy_into", { paths, dir }),
   remove: (path: string) => invoke<void>("delete_path", { path }),
   listFiles: (root: string) => invoke<string[]>("list_files", { root }),
   watch: (root: string) => invoke<void>("watch_root", { root }),
@@ -49,8 +50,8 @@ export const fs = {
   replaceInFiles: (paths: string[], query: string, opts: SearchFlags, replacement: string, target?: ReplaceTarget) =>
     invoke<number>("replace_in_files", { paths, query, replacement, target: target ?? null, ...flagArgs(opts) }),
   git: (root: string) => invoke<GitStatus>("git_status", { root }),
-  format: (path: string, root: string, content: string, eslint: boolean) =>
-    invoke<Formatted>("format_file", { path, root, content, eslint }),
+  format: (path: string, root: string, content: string, eslint: boolean, tabWidth: number, useTabs: boolean) =>
+    invoke<Formatted>("format_file", { path, root, content, eslint, tabWidth, useTabs }),
   logPath: () => invoke<string>("log_path"),
 };
 

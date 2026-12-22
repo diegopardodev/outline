@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
+use tauri::{AppHandle, Manager};
 
 #[derive(Serialize)]
 pub struct Formatted {
@@ -91,10 +92,30 @@ fn eslint_fix(file: &Path, root: &Path, content: &str) -> Result<Option<String>,
         .map(str::to_string))
 }
 
-fn prettier(file: &Path, root: &Path, content: &str) -> Result<Option<String>, String> {
-    let Some((bin, cwd)) = find_bin(file, root, "prettier") else { return Ok(None) };
+// The project's own Prettier wins; otherwise fall back to the copy installed next to the
+// bundled language servers, then to one on the login PATH.
+fn find_prettier(app: &AppHandle, file: &Path, root: &Path) -> Option<(PathBuf, PathBuf)> {
+    if let Some(found) = find_bin(file, root, "prettier") {
+        return Some(found);
+    }
+    let cwd = file.parent().unwrap_or(root).to_path_buf();
+    let bundled = app.path().app_data_dir().ok().map(|d| d.join("servers/node_modules/.bin/prettier"));
+    bundled
+        .filter(|p| p.is_file())
+        .or_else(|| login_path().iter().map(|d| d.join("prettier")).find(|p| p.is_file()))
+        .map(|bin| (bin, cwd))
+}
+
+fn prettier(app: &AppHandle, file: &Path, root: &Path, content: &str, tab_width: u32, use_tabs: bool) -> Result<Option<String>, String> {
+    let Some((bin, cwd)) = find_prettier(app, file, root) else { return Ok(None) };
     let path = file.to_string_lossy();
-    let (ok, out, stderr) = run(&bin, &cwd, &["--stdin-filepath", &path], content)?;
+    let width = tab_width.clamp(1, 16).to_string();
+    // A Prettier config file in the project still takes precedence over the editor's indentation.
+    let mut args = vec!["--stdin-filepath", &path, "--config-precedence", "prefer-file", "--tab-width", &width];
+    if use_tabs {
+        args.push("--use-tabs");
+    }
+    let (ok, out, stderr) = run(&bin, &cwd, &args, content)?;
     if ok {
         return Ok(Some(out));
     }
@@ -105,7 +126,15 @@ fn prettier(file: &Path, root: &Path, content: &str) -> Result<Option<String>, S
 }
 
 #[tauri::command]
-pub async fn format_file(path: String, root: String, content: String, eslint: bool) -> Result<Formatted, String> {
+pub async fn format_file(
+    app: AppHandle,
+    path: String,
+    root: String,
+    content: String,
+    eslint: bool,
+    tab_width: u32,
+    use_tabs: bool,
+) -> Result<Formatted, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let file = PathBuf::from(&path);
         let root = PathBuf::from(&root);
@@ -122,7 +151,7 @@ pub async fn format_file(path: String, root: String, content: String, eslint: bo
                 Err(e) => warning = Some(e),
             }
         }
-        match prettier(&file, &root, &text) {
+        match prettier(&app, &file, &root, &text, tab_width, use_tabs) {
             Ok(Some(next)) => {
                 text = next;
                 tools.push("Prettier".to_string());

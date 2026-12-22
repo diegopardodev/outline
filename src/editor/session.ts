@@ -39,7 +39,7 @@ import {
 import { nextDiagnostic, previousDiagnostic } from "@codemirror/lint";
 import { openSearchPanel } from "@codemirror/search";
 import { bracketMatching, foldGutter, foldKeymap, indentOnInput, indentUnit } from "@codemirror/language";
-import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
+import { closeBrackets, deleteBracketPair } from "@codemirror/autocomplete";
 import { EditorSelection as Sel, Prec, type StateCommand } from "@codemirror/state";
 import type { Command as ViewCommand } from "@codemirror/view";
 import { highlightSelectionMatches, search, searchKeymap } from "@codemirror/search";
@@ -48,7 +48,8 @@ import { diff } from "@codemirror/merge";
 import { editorHighlight, editorTheme } from "./theme";
 import { completionExtensions, setOtherDocsProvider } from "./completion";
 import { gitDecorations, setGitBase } from "./decorations";
-import { indentGuides, overviewRuler } from "./decorations";
+import { indentGuides, overviewRuler, wrapIndent } from "./decorations";
+import { autoRenameTag } from "./tags";
 import { docPath } from "./snippets";
 import { lsp, type TextEdit } from "../lsp/client";
 import { describe } from "../lib/languages";
@@ -57,7 +58,7 @@ import { get, set, useStore, type Problem } from "../store";
 
 type Eol = "\n" | "\r\n";
 // `indent` is set when the user picks an indentation from the status bar, overriding detection.
-type Doc = { state: EditorState; saved: Text; eol: Eol; savedEol: Eol; indent?: Indent; scroll?: StateEffect<unknown> };
+type Doc = { state: EditorState; saved: Text; eol: Eol; savedEol: Eol; indent?: Indent; lsp?: Extension; scroll?: StateEffect<unknown> };
 
 // CodeMirror stores lines without separators, so remember each file's line ending
 // and write it back on save instead of silently converting CRLF files to LF.
@@ -76,6 +77,7 @@ const language = new Compartment();
 const wrapping = new Compartment();
 const indentation = new Compartment();
 const lspSlot = new Compartment();
+const mirrorLspSlot = new Compartment();
 const pathSlot = new Compartment();
 const mirrorLanguage = new Compartment();
 const sync = Annotation.define<boolean>();
@@ -99,7 +101,7 @@ function makeIndent(useTabs: boolean, size: number): Indent {
 }
 
 function configuredIndent(): Indent {
-  const size = Math.max(1, Math.min(16, settings["editor.tabSize"] ?? 2));
+  const size = Math.max(1, Math.min(16, settings["editor.tabSize"] ?? 4));
   return makeIndent(settings["editor.insertSpaces"] === false, size);
 }
 
@@ -151,7 +153,7 @@ function refreshDirty(path: string) {
   const current = path === inView && view ? view.state.doc : d.state.doc;
   const dirty = !current.eq(d.saved) || d.eol !== d.savedEol;
   const tab = get().tabs.find((t) => t.path === path);
-  if (tab && tab.dirty !== dirty) set((s) => ({ tabs: s.tabs.map((t) => (t.path === path ? { ...t, dirty } : t)) }));
+  if (tab && tab.dirty !== dirty) set((s) => ({ tabs: s.tabs.map((t) => (t.path === path ? { ...t, dirty, preview: dirty ? false : t.preview } : t)) }));
 }
 
 function forwardable(u: ViewUpdate) {
@@ -242,6 +244,17 @@ const cursorsAtLineEnds: ViewCommand = (view) => {
   return true;
 };
 
+// Backspace between an auto-closed pair removes both brackets, but quotes are deleted one at a time.
+const quotes = `"'\``;
+const deletePairUnlessQuote: StateCommand = (target) => {
+  const { state } = target;
+  for (const r of state.selection.ranges) {
+    const before = state.sliceDoc(r.head - 1, r.head);
+    if (r.empty && before && quotes.includes(before) && state.sliceDoc(r.head, r.head + 1) === before) return false;
+  }
+  return deleteBracketPair(target);
+};
+
 const expandHistory = new WeakMap<EditorView, EditorSelection[]>();
 
 const expandSelection: ViewCommand = (view) => {
@@ -293,6 +306,8 @@ const vscodeMouse = [
   }),
 ];
 
+const wrapExtension = [EditorView.lineWrapping, wrapIndent];
+
 function sharedExtensions(indent: { unit: string; size: number }): Extension[] {
   return [
     lineNumbers(),
@@ -307,6 +322,7 @@ function sharedExtensions(indent: { unit: string; size: number }): Extension[] {
     indentOnInput(),
     bracketMatching(),
     closeBrackets(),
+    autoRenameTag,
     completionExtensions(),
     rectangularSelection({ eventFilter: (e) => e.altKey && e.shiftKey }),
     crosshairCursor(),
@@ -318,7 +334,7 @@ function sharedExtensions(indent: { unit: string; size: number }): Extension[] {
     vscodeKeymap,
     vscodeMouse,
     keymap.of([
-      ...closeBracketsKeymap,
+      { key: "Backspace", run: deletePairUnlessQuote },
       { key: "Mod-/", run: toggleComment },
       { key: "Alt-ArrowUp", run: moveLineUp },
       { key: "Alt-ArrowDown", run: moveLineDown },
@@ -332,7 +348,7 @@ function sharedExtensions(indent: { unit: string; size: number }): Extension[] {
     editorHighlight,
     overviewRuler,
     indentGuides,
-    wrapping.of(get().wrap ? EditorView.lineWrapping : []),
+    wrapping.of(get().wrap ? wrapExtension : []),
   ];
 }
 
@@ -341,7 +357,7 @@ function baseExtensions(indent: Indent, path: string): Extension[] {
 }
 
 function mirrorExtensions(indent: Indent, path: string): Extension[] {
-  return [...sharedExtensions(indent), pathSlot.of(docPath.of(path)), mirrorLanguage.of([]), focusTracker(1), mirrorListener];
+  return [...sharedExtensions(indent), pathSlot.of(docPath.of(path)), mirrorLanguage.of([]), mirrorLspSlot.of(docs.get(path)?.lsp ?? []), focusTracker(1), mirrorListener];
 }
 
 function currentState(path: string): EditorState | null {
@@ -377,11 +393,20 @@ function applySpec(path: string, make: (state: EditorState) => TransactionSpec) 
   }
 }
 
+// Both panes talk to the language server, so completion and hovers work on either side of a split.
+function setLanguageServer(path: string, ext: Extension) {
+  const d = docs.get(path);
+  if (!d) return;
+  d.lsp = ext;
+  applyEffects(path, [lspSlot.reconfigure(ext)]);
+  if (view2 && inView2 === path) view2.dispatch({ effects: mirrorLspSlot.reconfigure(ext) });
+}
+
 function attachLanguageServer(path: string) {
   lsp
     .attach(path, get().root)
     .then((ext) => {
-      if (ext && docs.has(path)) applyEffects(path, [lspSlot.reconfigure(ext)]);
+      if (ext) setLanguageServer(path, ext);
     })
     .catch(() => {});
 }
@@ -680,6 +705,24 @@ export const session = {
     return true;
   },
 
+  // Indentation the formatter should produce: an explicit status-bar choice for this file,
+  // otherwise the configured editor indentation (4 spaces by default).
+  formatIndent(path: string): Indent {
+    return docs.get(path)?.indent ?? configuredIndent();
+  },
+
+  // After formatting, re-detect the file's indentation so new lines match the formatted code.
+  adoptIndentation(path: string) {
+    const d = docs.get(path);
+    const state = currentState(path);
+    if (!d || !state || d.indent) return;
+    const indent = detectIndent(state.doc);
+    const effects = [indentation.reconfigure(indentExtension(indent))];
+    applyEffects(path, effects);
+    if (view2 && inView2 === path) view2.dispatch({ effects });
+    publishMeta();
+  },
+
   indentOf(path: string) {
     const state = currentState(path);
     return state ? indentFor(path, state.doc) : configuredIndent();
@@ -699,7 +742,7 @@ export const session = {
   rename(from: string, to: string) {
     const d = docs.get(from);
     if (!d) return;
-    applyEffects(from, [lspSlot.reconfigure([])]);
+    setLanguageServer(from, []);
     lsp.release(from);
     docs.delete(from);
     docs.set(to, d);
@@ -713,13 +756,13 @@ export const session = {
 
   reattachLanguageServers() {
     for (const path of docs.keys()) {
-      applyEffects(path, [lspSlot.reconfigure([])]);
+      setLanguageServer(path, []);
       attachLanguageServer(path);
     }
   },
 
   setWrap(on: boolean) {
-    const effect = wrapping.reconfigure(on ? EditorView.lineWrapping : []);
+    const effect = wrapping.reconfigure(on ? wrapExtension : []);
     for (const path of docs.keys()) applyEffects(path, [effect]);
     view2?.dispatch({ effects: effect });
   },

@@ -13,7 +13,7 @@ import {
   type Transport,
   type WorkspaceFile,
 } from "@codemirror/lsp-client";
-import { Facet, RangeSetBuilder, type ChangeSet, type Extension, type Text } from "@codemirror/state";
+import { ChangeSet, Facet, RangeSetBuilder, type Extension, type Text } from "@codemirror/state";
 import { Decoration, EditorView, ViewPlugin, WidgetType, hoverTooltip, keymap, type DecorationSet, type ViewUpdate } from "@codemirror/view";
 import { Marked } from "marked";
 import DOMPurify from "dompurify";
@@ -145,7 +145,7 @@ class TauriTransport implements Transport {
         this.reply(value.id, [{ uri: pathToUri(this.root), name: this.root.slice(this.root.lastIndexOf("/") + 1) || this.root }]);
         return true;
       case "workspace/configuration":
-        this.reply(value.id, (value.params?.items ?? []).map(() => null));
+        this.reply(value.id, (value.params?.items ?? []).map((item: { section?: string }) => configSection(item.section)));
         return true;
       case "workspace/diagnostic/refresh":
         this.reply(value.id, null);
@@ -168,6 +168,8 @@ class TauriTransport implements Transport {
 
 class OutlineFile implements WorkspaceFile {
   view: EditorView | null = null;
+  // Both split panes can show the same file; `view` is the one last opened or edited.
+  views: EditorView[] = [];
   constructor(
     public uri: string,
     public languageId: string,
@@ -195,6 +197,13 @@ export type CodeAction = {
   data?: unknown;
 };
 
+// TypeScript (tsgo) reads its preferences from these sections. "auto" makes JSX attribute completions
+// insert `className="|"` for string props and `onClick={|}` for the rest, like VS Code.
+const tsConfig = { preferences: { jsxAttributeCompletionStyle: "auto" } };
+function configSection(section?: string) {
+  return section === "js/ts" || section === "typescript" || section === "javascript" ? tsConfig : null;
+}
+
 let applyEditHandler: (edit: WorkspaceEdit) => Promise<boolean> = async () => false;
 export function setApplyEditHandler(fn: (edit: WorkspaceEdit) => Promise<boolean>) {
   applyEditHandler = fn;
@@ -216,15 +225,20 @@ class OutlineWorkspace extends Workspace {
   syncFiles(): ReturnType<Workspace["syncFiles"]> {
     const updates: { file: WorkspaceFile; prevDoc: Text; changes: ChangeSet }[] = [];
     for (const file of this.files) {
-      if (!file.view) continue;
-      const plugin = LSPPlugin.get(file.view);
-      if (!plugin || plugin.uri !== file.uri) continue;
-      const changes = plugin.unsyncedChanges;
-      if (changes.empty) continue;
+      const plugins = file.views.map((v) => LSPPlugin.get(v)).filter((p): p is LSPPlugin => p?.uri === file.uri);
+      const edited = plugins.find((p) => !p.unsyncedChanges.empty);
+      if (!edited) continue;
+      const doc = edited.view.state.doc;
+      const changes =
+        edited.unsyncedChanges.length === file.doc.length
+          ? edited.unsyncedChanges
+          : ChangeSet.of({ from: 0, to: file.doc.length, insert: doc }, file.doc.length);
       updates.push({ changes, file, prevDoc: file.doc });
-      file.doc = file.view.state.doc;
+      file.view = edited.view;
+      file.doc = doc;
       file.version++;
-      plugin.clear();
+      // The panes mirror each other's edits, so one update covers both.
+      for (const p of plugins) p.clear();
     }
     return updates;
   }
@@ -234,11 +248,14 @@ class OutlineWorkspace extends Workspace {
     if (!existing) {
       const file = new OutlineFile(uri, languageId, 0, view.state.doc);
       file.view = view;
+      file.views = [view];
       this.files.push(file);
       this.client.didOpen(file);
       return;
     }
     existing.view = view;
+    for (const other of existing.views) if (other !== view) LSPPlugin.get(other)?.clear();
+    if (!existing.views.includes(view)) existing.views.push(view);
     if (!existing.doc.eq(view.state.doc)) {
       existing.doc = view.state.doc;
       existing.version++;
@@ -251,7 +268,9 @@ class OutlineWorkspace extends Workspace {
 
   closeFile(uri: string, view: EditorView) {
     const file = this.getFile(uri) as OutlineFile | null;
-    if (file && file.view === view) file.view = null;
+    if (!file) return;
+    file.views = file.views.filter((v) => v !== view);
+    if (file.view === view) file.view = file.views[0] ?? null;
   }
 
   release(uri: string) {

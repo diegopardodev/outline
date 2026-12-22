@@ -2,7 +2,9 @@ import { create } from "zustand";
 import type { Entry, SearchResult } from "./lib/fs";
 import { load } from "./lib/persist";
 
-export type Tab = { path: string; name: string; dirty: boolean; kind?: "image" | "diff" };
+// A preview tab (italic) is replaced by the next file opened in preview, like in VS Code.
+// Editing, saving, double-clicking or dragging it makes it permanent.
+export type Tab = { path: string; name: string; dirty: boolean; kind?: "image" | "diff"; preview?: boolean };
 
 export type Problem = {
   path: string;

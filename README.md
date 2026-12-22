@@ -11,7 +11,7 @@ Outline aims for the essentials of a modern editor (language servers, an integra
 
 - **Editing**: CodeMirror 6 with syntax highlighting for many languages, code folding, multi-cursor, find and replace, and word wrap.
 - **Language servers**: diagnostics, completion, go to symbol, workspace symbols, quick fixes and organize imports through LSP.
-- **Formatting**: format on save with Prettier, with an optional ESLint `--fix` pass.
+- **Formatting**: format on save with Prettier (the project's own, or a fallback copy in the app's `servers` folder or on `PATH`), with an optional ESLint `--fix` pass. Without a Prettier config, code is indented with `editor.tabSize` (4 by default).
 - **Workspace**: file tree with Material icons, tabs, split editor groups, breadcrumbs, back/forward navigation, and reopening closed tabs.
 - **Search and replace**: fuzzy quick open, a command palette, and project-wide search and replace (`⇧⌘H`) that respects `.gitignore`, with a preview of every change. Open files are edited in place, so replacements can be undone.
 - **Status bar**: branch, problems, cursor position, indentation, line endings (LF/CRLF) and language. Click indentation or line endings to change them.
@@ -116,7 +116,7 @@ Settings are stored in `~/.outline/settings.json` (JSON with comments). Open the
 {
   "editor.fontFamily": "Berkeley Mono",
   "editor.fontSize": 15,
-  "editor.tabSize": 2,
+  "editor.tabSize": 4,
   "editor.formatOnSave": true,
   "workbench.colorTheme": "tokyo-night",
   "workbench.appearance": "system",

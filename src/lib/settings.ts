@@ -27,7 +27,7 @@ export const settingsTemplate = `// Outline settings. Uncomment a line to overri
   // "editor.fontFamily": "Berkeley Mono",
   // "editor.fontSize": 15,
   // "editor.fontWeight": 400,
-  // "editor.tabSize": 2,
+  // "editor.tabSize": 4,
   // "editor.insertSpaces": true,
   // "editor.detectIndentation": true,
   // "editor.wordWrap": false,

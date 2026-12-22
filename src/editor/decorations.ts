@@ -352,3 +352,44 @@ export const indentGuides = [
     ".cm-content": { "--guide-offset": "6px" },
   }),
 ];
+
+// With word wrap on, continuation rows start at the line's own indentation instead of column 0:
+// the line is padded by its leading whitespace width and the first row pulled back with a negative text-indent.
+const wrapCache = new Map<number, Decoration>();
+
+function wrapDecoration(cols: number) {
+  let deco = wrapCache.get(cols);
+  if (!deco) {
+    deco = Decoration.line({ attributes: { style: `padding-left: calc(var(--guide-offset) + ${cols}ch); text-indent: -${cols}ch;` } });
+    wrapCache.set(cols, deco);
+  }
+  return deco;
+}
+
+function buildWrapIndent(view: EditorView): DecorationSet {
+  const { state } = view;
+  const builder = new RangeSetBuilder<Decoration>();
+  for (const { from, to } of view.visibleRanges) {
+    let pos = from;
+    while (pos <= to) {
+      const line = state.doc.lineAt(pos);
+      const { col, blank } = indentWidth(line.text, state.tabSize);
+      if (col > 0 && !blank) builder.add(line.from, line.from, wrapDecoration(col));
+      pos = line.to + 1;
+    }
+  }
+  return builder.finish();
+}
+
+export const wrapIndent = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet;
+    constructor(view: EditorView) {
+      this.decorations = buildWrapIndent(view);
+    }
+    update(u: ViewUpdate) {
+      if (u.docChanged || u.viewportChanged || u.startState.tabSize !== u.state.tabSize) this.decorations = buildWrapIndent(u.view);
+    }
+  },
+  { decorations: (v) => v.decorations },
+);

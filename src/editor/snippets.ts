@@ -17,7 +17,7 @@ const snippets: Snippet[] = [
     prefix: "rfc",
     description: "React function component",
     extensions: reactFiles,
-    body: (name) => `export default function \${1:${name}}() {\n\treturn <div>\${2}</div>;\n}\n`,
+    body: (name) => `export default function \${1:${name}}() {\n\treturn (\n\t\t<>\n\t\t\t\${2}\n\t\t</>\n\t);\n}\n`,
   },
 ];
 

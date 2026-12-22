@@ -1,10 +1,70 @@
-import { useState } from "react";
+import { useState, type MouseEvent } from "react";
 import { X } from "lucide-react";
 import { useStore, set } from "../store";
-import { activate, closeAll, closeOthers, closeTab, copyPath, moveTab, openToSide } from "../actions";
+import { activate, keepOpen, closeAll, closeOthers, closeTab, copyPath, dropInEditor, moveTab, openToSide } from "../actions";
 import { fs } from "../lib/fs";
+import { editorZoneAt, showEditorZone, type EditorZone } from "../lib/editorDrop";
 import { FileIcon } from "./FileIcon";
 import { bindingLabel } from "../commands";
+
+// Tabs are dragged with mouse events because Tauri takes over native drag and drop to receive Finder
+// files. Over the tab bar they reorder; over the editor they open on that side. A press that doesn't
+// turn into a drag activates the tab on release, so dragging doesn't change what each pane shows.
+function pressTab(e: MouseEvent, path: string, name: string, setDragging: (path: string | null) => void) {
+  const { clientX: startX, clientY: startY } = e;
+  let ghost: HTMLElement | null = null;
+  let zone: EditorZone | null = null;
+
+  const move = (ev: globalThis.MouseEvent) => {
+    if (!ghost) {
+      if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 5) return;
+      ghost = document.createElement("div");
+      ghost.className = "tree-drag-ghost";
+      ghost.textContent = name;
+      document.body.appendChild(ghost);
+      document.body.classList.add("tree-dragging");
+      setDragging(path);
+    }
+    ghost.style.transform = `translate(${ev.clientX + 12}px, ${ev.clientY + 8}px)`;
+    const hit = editorZoneAt(ev.clientX, ev.clientY);
+    zone = hit?.zone ?? null;
+    showEditorZone(hit);
+    const over = document.elementFromPoint(ev.clientX, ev.clientY)?.closest<HTMLElement>(".tab");
+    const target = over?.dataset.path;
+    if (!over || !target || target === path) return;
+    const paths = useStore.getState().tabs.map((t) => t.path);
+    const box = over.getBoundingClientRect();
+    const pastMiddle = ev.clientX > box.left + box.width / 2;
+    // Wait for the middle of the tab, or tabs of different widths would keep swapping back and forth.
+    if (paths.indexOf(target) > paths.indexOf(path) === pastMiddle) moveTab(path, target);
+  };
+  const finish = (drop: boolean) => {
+    window.removeEventListener("mousemove", move, true);
+    window.removeEventListener("mouseup", up, true);
+    window.removeEventListener("keydown", key, true);
+    const dragged = !!ghost;
+    ghost?.remove();
+    showEditorZone(null);
+    document.body.classList.remove("tree-dragging");
+    setDragging(null);
+    if (!drop) return;
+    if (!dragged) activate(path);
+    else {
+      keepOpen(path);
+      if (zone !== null) dropInEditor(path, zone);
+    }
+  };
+  const up = () => finish(true);
+  const key = (ev: KeyboardEvent) => {
+    if (ev.key !== "Escape") return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    finish(false);
+  };
+  window.addEventListener("mousemove", move, true);
+  window.addEventListener("mouseup", up, true);
+  window.addEventListener("keydown", key, true);
+}
 
 export function Tabs() {
   const tabs = useStore((s) => s.tabs);
@@ -22,20 +82,15 @@ export function Tabs() {
         return (
           <div
             key={t.path}
-            className={`tab${t.path === active ? " active" : ""}${t.dirty ? " dirty" : ""}${dragging === t.path ? " dragging" : ""}`}
+            className={`tab${t.path === active ? " active" : ""}${t.preview ? " preview" : ""}${t.dirty ? " dirty" : ""}${dragging === t.path ? " dragging" : ""}`}
             title={t.path}
-            draggable
-            onDragStart={() => setDragging(t.path)}
-            onDragEnd={() => setDragging(null)}
-            onDragOver={(e) => {
-              e.preventDefault();
-              if (dragging && dragging !== t.path) moveTab(dragging, t.path);
-            }}
+            data-path={t.path}
+            onDoubleClick={() => keepOpen(t.path)}
             onMouseDown={(e) => {
               if (e.button === 1) {
                 e.preventDefault();
                 closeTab(t.path);
-              } else if (e.button === 0) activate(t.path);
+              } else if (e.button === 0 && !e.ctrlKey) pressTab(e, t.path, t.name, setDragging);
             }}
             onContextMenu={(e) => {
               e.preventDefault();

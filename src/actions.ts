@@ -7,6 +7,7 @@ import { load as persistLoad, save as persistSave } from "./lib/persist";
 import { session } from "./editor/session";
 import { setFolderCustomizations } from "./lib/icons";
 import { lsp, setApplyEditHandler, setDisplayHandler, setServerExitHandler, uriToPath, type CodeAction, type WorkspaceEdit } from "./lsp/client";
+import type { EditorZone } from "./lib/editorDrop";
 import { isImage } from "./lib/media";
 import { diffPath, isDiffPath, parseDiffPath, type DiffSide } from "./lib/diffpath";
 import { appearance, eslintFixOnSave, formatOnSave, loadSettings, settingsPath } from "./lib/settings";
@@ -222,7 +223,26 @@ export async function openFileDialog() {
   if (typeof picked === "string") await openFile(picked);
 }
 
-export async function openFile(path: string, opts: { quiet?: boolean; activate?: boolean } = {}) {
+export function keepOpen(path: string) {
+  if (!get().tabs.some((t) => t.path === path && t.preview)) return;
+  set((s) => ({ tabs: s.tabs.map((t) => (t.path === path ? { ...t, preview: false } : t)) }));
+}
+
+// The preview tab that opening `path` in preview would replace. One shown in the other split pane
+// is kept (made permanent) instead, so opening a file never changes the pane you aren't using.
+function replaceablePreview(path: string): Tab | null {
+  const s = get();
+  const tab = s.tabs.find((t) => t.preview && t.path !== path);
+  if (!tab) return null;
+  const other = s.split ? (s.split.focus === 1 ? s.split.left : s.split.right) : null;
+  if (tab.dirty || session.isDirty(tab.path) || other === tab.path) {
+    keepOpen(tab.path);
+    return null;
+  }
+  return tab;
+}
+
+export async function openFile(path: string, opts: { quiet?: boolean; activate?: boolean; preview?: boolean } = {}) {
   const { tabs } = get();
   if (tabs.some((t) => t.path === path)) {
     if (opts.activate !== false) activate(path);
@@ -234,14 +254,26 @@ export async function openFile(path: string, opts: { quiet?: boolean; activate?:
     if (!image && !diff) session.open(path, await fs.readFile(path));
     const name = diff ? `${basename(diff.path)} (${diff.side === "staged" ? "Index" : "Working Tree"})` : basename(path);
     const kind = diff ? ("diff" as const) : image ? ("image" as const) : undefined;
-    const tab: Tab = { path, name, dirty: false, ...(kind ? { kind } : {}) };
+    const tab: Tab = { path, name, dirty: false, ...(kind ? { kind } : {}), ...(opts.preview ? { preview: true } : {}) };
+    const replaced = opts.preview ? replaceablePreview(path) : null;
     set((s) => {
-      const i = s.tabs.findIndex((t) => t.path === s.active);
       const next = [...s.tabs];
-      next.splice(i < 0 ? next.length : i + 1, 0, tab);
+      const at = replaced ? next.findIndex((t) => t.path === replaced.path) : -1;
+      if (at >= 0) next.splice(at, 1, tab);
+      else {
+        const i = next.findIndex((t) => t.path === s.active);
+        next.splice(i < 0 ? next.length : i + 1, 0, tab);
+      }
       return { tabs: next };
     });
     if (opts.activate !== false) activate(path);
+    if (replaced) {
+      session.close(replaced.path);
+      set((s) => ({
+        split: s.split && { ...s.split, left: s.split.left === replaced.path ? path : s.split.left, right: s.split.right === replaced.path ? path : s.split.right },
+        active: s.active === replaced.path ? path : s.active,
+      }));
+    }
     if (!kind) refreshBases(path);
     return true;
   } catch (e) {
@@ -303,6 +335,41 @@ export function openToSide(path: string) {
   }
   focusPane(1, false);
   openFile(path);
+}
+
+// Opens a file dragged onto the editor area, creating the split when it lands on one side.
+export async function dropInEditor(path: string, zone: EditorZone) {
+  const s = get();
+  if (s.split && (zone === 0 || zone === 1)) {
+    const { left, right } = s.split;
+    const [here, there] = zone === 1 ? [right, left] : [left, right];
+    if (path === there && here && path !== here) {
+      // Already on the other side: swap the panes so each file stays visible once.
+      set({ split: { left: right, right: left, focus: zone }, active: path });
+      session.setFocused(zone);
+      showIn(0, right);
+      showIn(1, left);
+      session.focus();
+      return;
+    }
+    focusPane(zone, false);
+    if (path === here || (await openFile(path))) session.focus();
+    return;
+  }
+  if (!s.active || (zone !== "left" && zone !== "right")) {
+    await openFile(path);
+    return;
+  }
+  if (!(await openFile(path, { activate: false }))) return;
+  const { active, history, tabs } = get();
+  // Dragging the visible file aside leaves the previously viewed one in its place.
+  const previous = history.stack.filter((p) => p !== path && tabs.some((t) => t.path === p)).pop();
+  const other = active !== path ? active : (previous ?? tabs.find((t) => t.path !== path)?.path ?? path);
+  const focus = zone === "right" ? 1 : 0;
+  set({ split: focus === 1 ? { left: other, right: path, focus } : { left: path, right: other, focus } });
+  session.setFocused(focus);
+  if (focus === 1) showIn(0, other);
+  activate(path);
 }
 
 export async function togglePreview(path: string) {
@@ -536,7 +603,7 @@ export async function closeAll() {
 }
 
 function setDirty(path: string, dirty: boolean) {
-  set((s) => ({ tabs: s.tabs.map((t) => (t.path === path ? { ...t, dirty } : t)) }));
+  set((s) => ({ tabs: s.tabs.map((t) => (t.path === path ? { ...t, dirty, preview: dirty ? false : t.preview } : t)) }));
 }
 
 const formatting = new Set<string>();
@@ -550,18 +617,21 @@ export async function formatDocument(path?: string, explicit = true) {
   formatting.add(target);
   try {
     const base = root && target.startsWith(root + "/") ? root : dirname(target);
-    const result = await fs.format(target, base, before, eslintFixOnSave());
+    const indent = session.formatIndent(target);
+    const useTabs = indent.unit === "\t";
+    const result = await fs.format(target, base, before, eslintFixOnSave(), indent.size, useTabs);
     if (result.warning) toast(result.warning);
     if (result.tools.length) {
       if (session.content(target) !== before) return false;
       const changed = session.applyFormatted(target, result.content);
+      session.adoptIndentation(target);
       if (explicit && !changed) toast(`Already formatted (${result.tools.join(" + ")})`);
       return true;
     }
-    const indent = session.indentOf(target);
-    const edits = await lsp.formatting(target, indent.size, indent.unit !== "\t");
+    const edits = await lsp.formatting(target, indent.size, !useTabs);
     if (edits && session.content(target) === before) {
       session.applyEdits(target, edits);
+      session.adoptIndentation(target);
       return true;
     }
     if (explicit && !result.warning) toast("No formatter found for this file");
@@ -583,6 +653,7 @@ export async function saveFile(path?: string, opts: { format?: boolean } = {}) {
   try {
     await fs.writeFile(target, content);
     session.markSaved(target);
+    keepOpen(target);
     setDirty(target, false);
     refreshGit(300);
     if (target === (await settingsPath())) applySettings(true);
@@ -774,6 +845,33 @@ export async function moveEntries(input: string[], dir: string) {
   await Promise.all([...parents].map(loadDir));
   await Promise.all(Object.keys(get().expanded).filter((p) => moved.some((m) => p === m || p.startsWith(m + "/"))).map(loadDir));
   refreshGit();
+}
+
+// Copies files and folders dropped from Finder into a folder of the tree.
+export async function copyIntoDir(paths: string[], dir: string) {
+  let created: string[] = [];
+  try {
+    created = await fs.copyInto(paths, dir);
+  } catch (e) {
+    toast(errorText(e));
+  }
+  set((s) => ({
+    expanded: dir === s.root ? s.expanded : { ...s.expanded, [dir]: true },
+    selection: created,
+    selected: created[created.length - 1] ?? s.selected,
+    selectionAnchor: null,
+  }));
+  await loadDir(dir);
+  refreshGit();
+}
+
+// Opens a file or folder dropped from Finder outside the file tree.
+export async function openDropped(path: string) {
+  const isDir = await fs.readDir(path).then(
+    () => true,
+    () => false,
+  );
+  await openPath({ path, is_dir: isDir });
 }
 
 export function renameEntry(path: string) {
@@ -1016,8 +1114,8 @@ export function toggleMarkdownPreview(path?: string) {
   requestAnimationFrame(() => session.remeasure());
 }
 
-export async function openDiff(path: string, side: DiffSide = "work") {
-  await openFile(diffPath(path, side));
+export async function openDiff(path: string, side: DiffSide = "work", preview = false) {
+  await openFile(diffPath(path, side), { preview });
 }
 
 async function gitRun(label: string, fn: (root: string) => Promise<void>, done?: string) {
@@ -1267,7 +1365,7 @@ export function toggleSearchCollapsed(path: string) {
 }
 
 export async function openMatch(path: string, line: number, col: number, len: number) {
-  if (await openFile(path)) requestAnimationFrame(() => session.reveal(line, col, len));
+  if (await openFile(path, { preview: true })) requestAnimationFrame(() => session.reveal(line, col, len));
 }
 
 async function onFsChange(paths: string[]) {

@@ -29,7 +29,7 @@ function Row({ entry, staged }: { entry: GitEntry; staged: boolean }) {
     <div
       className={`git-row s-${shown === "!" ? "C" : shown}`}
       title={`${relative(root, entry.path)} · ${labels[shown] ?? shown}`}
-      onClick={() => (deleted || code === "U" ? openFile(entry.path) : openDiff(entry.path, staged ? "staged" : "work"))}
+      onClick={() => (deleted || code === "U" ? openFile(entry.path, { preview: true }) : openDiff(entry.path, staged ? "staged" : "work", true))}
       onContextMenu={(e) => {
         e.preventDefault();
         set({

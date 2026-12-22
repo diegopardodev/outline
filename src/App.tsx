@@ -11,6 +11,7 @@ import { StatusBar } from "./components/StatusBar";
 import { DialogHost, MenuHost, Toast } from "./components/Overlays";
 import { installShortcuts } from "./commands";
 import { boot } from "./actions";
+import { installFinderDrop } from "./components/FileTree";
 import { fontStack } from "./lib/fonts";
 import { applyColorTheme } from "./editor/themes";
 import { applyTerminalTheme } from "./terminal/manager";
@@ -39,11 +40,15 @@ export function App() {
 
   useEffect(() => {
     const off = installShortcuts();
+    const offDrop = installFinderDrop();
     if (!booted) {
       booted = true;
       boot();
     }
-    return off;
+    return () => {
+      off();
+      offDrop();
+    };
   }, []);
 
   return (

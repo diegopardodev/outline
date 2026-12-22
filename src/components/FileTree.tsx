@@ -2,7 +2,9 @@ import { memo, type MouseEvent } from "react";
 import { ChevronRight } from "lucide-react";
 import { useStore, set } from "../store";
 import { fs, type Entry } from "../lib/fs";
-import { copyPath, deleteEntries, deleteEntry, moveEntries, toggleDir as expandDir, newFile, newFolder, openDiff, openFile, openToSide, renameEntry, selectInTree, toggleDir, treeSelection } from "../actions";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { editorZoneAt, showEditorZone, type EditorZone } from "../lib/editorDrop";
+import { copyIntoDir, dropInEditor, keepOpen, openDropped, copyPath, deleteEntries, deleteEntry, moveEntries, toggleDir as expandDir, newFile, newFolder, openDiff, openFile, openToSide, renameEntry, selectInTree, toggleDir, treeSelection } from "../actions";
 import { FileIcon, FolderIcon } from "./FileIcon";
 import { session } from "../editor/session";
 
@@ -62,6 +64,7 @@ type Drag = {
   active: boolean;
   ghost: HTMLElement | null;
   target: string | null;
+  zone: EditorZone | null;
   marked: HTMLElement | null;
   hoverTimer: number;
   hoverDir: string | null;
@@ -99,6 +102,17 @@ function valid(dir: string, paths: string[]) {
   return paths.some((p) => p !== dir && !dir.startsWith(p + "/") && p.slice(0, p.lastIndexOf("/")) !== dir);
 }
 
+function filesOf(paths: string[]) {
+  const { tree } = useStore.getState();
+  return paths.filter((p) => tree[p.slice(0, p.lastIndexOf("/"))]?.some((e) => e.path === p && !e.is_dir));
+}
+
+async function openDragged(paths: string[], zone: EditorZone) {
+  const [first, ...rest] = filesOf(paths);
+  for (const path of rest) await openFile(path, { activate: false });
+  if (first) await dropInEditor(first, zone);
+}
+
 function onMove(e: globalThis.MouseEvent) {
   if (!drag) return;
   if (!drag.active) {
@@ -120,6 +134,9 @@ function onMove(e: globalThis.MouseEvent) {
     drag.target = null;
     mark(null);
   }
+  const zone = !hit && filesOf(drag.paths).length ? editorZoneAt(e.clientX, e.clientY) : null;
+  drag.zone = zone?.zone ?? null;
+  showEditorZone(zone);
   const hoverDir = hit && hit.el.classList.contains("tree-row") ? hit.dir : null;
   if (hoverDir !== drag.hoverDir) {
     drag.hoverDir = hoverDir;
@@ -137,16 +154,18 @@ function endDrag(drop: boolean) {
   window.removeEventListener("mouseup", onUp, true);
   window.removeEventListener("keydown", onKey, true);
   if (!drag) return;
-  const { active, target, paths } = drag;
+  const { active, target, zone, paths } = drag;
   window.clearTimeout(drag.hoverTimer);
   drag.ghost?.remove();
   mark(null);
+  showEditorZone(null);
   document.body.classList.remove("tree-dragging");
   drag = null;
   if (active) {
     suppressClick = true;
     setTimeout(() => (suppressClick = false), 0);
     if (drop && target) moveEntries(paths, target);
+    else if (drop && zone !== null) openDragged(paths, zone);
   }
 }
 
@@ -166,10 +185,66 @@ function startDrag(e: MouseEvent, path: string) {
   if (e.button !== 0 || e.shiftKey || e.metaKey || e.ctrlKey) return;
   const current = treeSelection();
   const paths = current.length > 1 && current.includes(path) ? current : [path];
-  drag = { paths, startX: e.clientX, startY: e.clientY, active: false, ghost: null, target: null, marked: null, hoverTimer: 0, hoverDir: null };
+  drag = { paths, startX: e.clientX, startY: e.clientY, active: false, ghost: null, target: null, zone: null, marked: null, hoverTimer: 0, hoverDir: null };
   window.addEventListener("mousemove", onMove, true);
   window.addEventListener("mouseup", onUp, true);
   window.addEventListener("keydown", onKey, true);
+}
+
+// Files dragged in from Finder arrive as native drag-drop events (the webview never sees HTML drag events),
+// with positions in physical pixels. Dropping on the tree copies into the folder under the pointer;
+// dropping anywhere else opens the item.
+let finderMarked: HTMLElement | null = null;
+let finderHoverDir: string | null = null;
+let finderHoverTimer = 0;
+
+function markFinder(el: HTMLElement | null) {
+  if (finderMarked === el) return;
+  finderMarked?.classList.remove("drop-target");
+  el?.classList.add("drop-target");
+  finderMarked = el;
+}
+
+function hoverFinder(dir: string | null) {
+  if (dir === finderHoverDir) return;
+  finderHoverDir = dir;
+  window.clearTimeout(finderHoverTimer);
+  if (dir && !useStore.getState().expanded[dir]) {
+    finderHoverTimer = window.setTimeout(() => {
+      if (finderHoverDir === dir && !useStore.getState().expanded[dir]) expandDir(dir);
+    }, 700);
+  }
+}
+
+export function installFinderDrop() {
+  let off: (() => void) | null = null;
+  let disposed = false;
+  getCurrentWebview()
+    .onDragDropEvent(({ payload }) => {
+      if (payload.type === "leave") {
+        markFinder(null);
+        hoverFinder(null);
+        return;
+      }
+      const scale = window.devicePixelRatio || 1;
+      const hit = dropTargetAt(payload.position.x / scale, payload.position.y / scale);
+      if (payload.type === "drop") {
+        markFinder(null);
+        hoverFinder(null);
+        if (!payload.paths.length) return;
+        if (hit) copyIntoDir(payload.paths, hit.dir);
+        else openDropped(payload.paths[0]);
+        return;
+      }
+      markFinder(hit?.el ?? null);
+      hoverFinder(hit && hit.el.classList.contains("tree-row") ? hit.dir : null);
+    })
+    .then((fn) => (disposed ? fn() : (off = fn)))
+    .catch(() => {});
+  return () => {
+    disposed = true;
+    off?.();
+  };
 }
 
 const Row = memo(function Row({ entry, depth }: { entry: Entry; depth: number }) {
@@ -198,10 +273,12 @@ const Row = memo(function Row({ entry, depth }: { entry: Entry; depth: number })
           if (entry.is_dir) return toggleDir(entry.path);
           selectInTree(entry.path, "single");
           const tree = e.currentTarget.closest<HTMLElement>(".tree");
-          openFile(entry.path).then(() => requestAnimationFrame(() => tree?.focus()));
+          openFile(entry.path, { preview: true }).then(() => requestAnimationFrame(() => tree?.focus()));
         }}
         onDoubleClick={() => {
-          if (!entry.is_dir) requestAnimationFrame(() => session.focus());
+          if (entry.is_dir) return;
+          keepOpen(entry.path);
+          requestAnimationFrame(() => session.focus());
         }}
         onContextMenu={(e) => openMenu(e, entry)}
         title={entry.path}

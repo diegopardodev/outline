@@ -45,7 +45,7 @@ function Pane({ pane }: { pane: 0 | 1 }) {
     }
     session.mountSecondary(host.current);
     showIn(1, get().split?.right ?? null);
-    session.setFocused(1);
+    session.setFocused(get().split?.focus ?? 1);
     requestAnimationFrame(() => session.focus());
     return () => session.unmountSecondary();
   }, [pane]);

@@ -95,7 +95,8 @@ function validFor(items: Item[]) {
     if (prefix) prefixes.add(prefix);
   }
   if (!prefixes.size) return wordOnly;
-  const alt = [...prefixes].map((p) => p.replace(/[^\w\s]/g, "\\$&")).join("|");
+  // With the `u` flag only syntax characters may be escaped: `\"` or `\~` would throw.
+  const alt = [...prefixes].map((p) => p.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&")).join("|");
   return new RegExp(`^(?:${alt})?[\\p{L}\\p{N}_$]*$`, "u");
 }
 
@@ -195,16 +196,19 @@ async function completeFromServer(ctx: CompletionContext, conn: Connection): Pro
 
   const doc = ctx.state.doc;
   const defaultRange = list.itemDefaults?.editRange;
-  const firstEdit = list.items[0].textEdit;
-  const range = defaultRange
-    ? "insert" in defaultRange
-      ? defaultRange.insert
-      : defaultRange
-    : firstEdit
-      ? (firstEdit.range ?? firstEdit.insert)
-      : undefined;
+  const range = defaultRange ? ("insert" in defaultRange ? defaultRange.insert : defaultRange) : undefined;
   let from = word ? word.from : ctx.pos;
   if (range) from = toOffset(doc, range.start) ?? from;
+  // Items can replace different ranges: zod's `~standard` also replaces the dot before it, to become
+  // `["~standard"]`. The list starts where most items do, and the others adjust when applied.
+  const fallback = from;
+  const startOf = (item: Item) => {
+    const edit = item.textEdit?.range ?? item.textEdit?.insert;
+    return edit ? (toOffset(doc, edit.start) ?? fallback) : fallback;
+  };
+  const starts = new Map<number, number>();
+  for (const item of list.items) starts.set(startOf(item), (starts.get(startOf(item)) ?? 0) + 1);
+  for (const [start, count] of starts) if (count > (starts.get(from) ?? 0)) from = start;
 
   const sortKeys = [...new Set(list.items.map((i) => i.sortText ?? i.label))].sort();
   const rank = new Map(sortKeys.map((k, i) => [k, i]));
@@ -225,7 +229,11 @@ async function completeFromServer(ctx: CompletionContext, conn: Connection): Pro
   const options: ColorCompletion[] = list.items.map((item) => {
     const text = item.textEdit?.newText ?? item.textEditText ?? item.insertText ?? item.label;
     const isSnippet = (item.insertTextFormat ?? list.itemDefaults?.insertTextFormat) === 2;
-    const label = item.filterText ?? item.label;
+    // JSX attribute snippets come with filterText `className="$1"`; filter on the bare name instead.
+    const shift = startOf(item) - from;
+    const name = item.filterText && !(isSnippet && item.filterText.includes("$")) ? item.filterText : item.label.replace(/\?$/, "");
+    const lead = shift < 0 ? doc.sliceString(from + shift, from) : "";
+    const label = lead && name.startsWith(lead) ? name.slice(lead.length) : name;
     const display = item.label + (item.labelDetails?.detail ?? "");
     const swatch = item.kind === 16 && typeof item.documentation === "string" ? item.documentation : undefined;
     const option: ColorCompletion = {
@@ -240,10 +248,13 @@ async function completeFromServer(ctx: CompletionContext, conn: Connection): Pro
           done.set(item, full);
           return renderInfo(conn, full);
         }),
-      apply: (view, completion, start, end) => {
+      apply: (view, completion, listStart, end) => {
+        const start = listStart + shift;
         if (isSnippet) snippet(lspToSnippet(text))(view, completion, start, end);
         else view.dispatch({ ...insertCompletionText(view.state, text, start, end), annotations: pickedCompletion.of(completion) });
-        if (item.command?.command === "editor.action.triggerSuggest") setTimeout(() => startCompletion(view), 0);
+        // Reopen suggestions inside a freshly inserted `className="|"` so Tailwind classes show up right away.
+        const jsxString = isSnippet && /="\$1"$/.test(text);
+        if (item.command?.command === "editor.action.triggerSuggest" || jsxString) setTimeout(() => startCompletion(view), 0);
         const line = view.state.doc.lineAt(view.state.selection.main.head);
         const known = done.get(item) ?? (item.additionalTextEdits ? item : null);
         if (known) appendAdditionalEdits(view, known.additionalTextEdits, line.from);
